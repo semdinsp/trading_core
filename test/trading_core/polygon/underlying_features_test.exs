@@ -234,6 +234,147 @@ defmodule TradingCore.Polygon.UnderlyingFeaturesTest do
     end
   end
 
+  describe "ET session bounds across DST" do
+    defp ms(dt), do: DateTime.to_unix(dt, :millisecond)
+
+    defp in_session?(f, at) do
+      f2 = trade(f, "100.00", at, "1")
+      f2.vwap_v != f.vwap_v
+    end
+
+    # DST starts 2026-03-08: Friday 03-06 is EST (UTC-5), Monday 03-09
+    # is EDT (UTC-4). One struct carries the cached Friday bounds into
+    # Monday, so Monday must rebuild them rather than reuse Friday's.
+    test "March: the session moves an hour earlier in UTC after the switch" do
+      fri = F.new() |> trade("100.00", ms(~U[2026-03-06 15:00:00Z]), "1")
+      assert fri.vwap_date == ~D[2026-03-06]
+
+      refute in_session?(fri, ms(~U[2026-03-06 14:29:59.999Z]))
+      assert in_session?(fri, ms(~U[2026-03-06 14:30:00Z]))
+      assert in_session?(fri, ms(~U[2026-03-06 20:59:59.999Z]))
+      refute in_session?(fri, ms(~U[2026-03-06 21:00:00Z]))
+
+      mon = trade(fri, "100.00", ms(~U[2026-03-09 15:00:00Z]), "1")
+      assert mon.vwap_date == ~D[2026-03-09]
+
+      refute in_session?(mon, ms(~U[2026-03-09 13:29:59.999Z]))
+      assert in_session?(mon, ms(~U[2026-03-09 13:30:00Z]))
+      assert in_session?(mon, ms(~U[2026-03-09 19:59:59.999Z]))
+      refute in_session?(mon, ms(~U[2026-03-09 20:00:00Z]))
+    end
+
+    # DST ends 2026-11-01: Friday 10-30 is EDT, Monday 11-02 is EST.
+    test "November: the session moves an hour later in UTC after the switch" do
+      fri = F.new() |> trade("100.00", ms(~U[2026-10-30 15:00:00Z]), "1")
+
+      refute in_session?(fri, ms(~U[2026-10-30 13:29:59.999Z]))
+      assert in_session?(fri, ms(~U[2026-10-30 13:30:00Z]))
+      refute in_session?(fri, ms(~U[2026-10-30 20:00:00Z]))
+
+      mon = trade(fri, "100.00", ms(~U[2026-11-02 15:00:00Z]), "1")
+      assert mon.vwap_date == ~D[2026-11-02]
+
+      refute in_session?(mon, ms(~U[2026-11-02 13:30:00Z]))
+      refute in_session?(mon, ms(~U[2026-11-02 14:29:59.999Z]))
+      assert in_session?(mon, ms(~U[2026-11-02 14:30:00Z]))
+      assert in_session?(mon, ms(~U[2026-11-02 20:59:59.999Z]))
+      refute in_session?(mon, ms(~U[2026-11-02 21:00:00Z]))
+    end
+
+    test "pre- and post-market prints on the cached day are still excluded" do
+      f = F.new() |> trade("100.00", @t0, "100")
+
+      for at <- [
+            ms(~U[2026-09-23 08:00:00Z]),
+            ms(~U[2026-09-23 13:29:59Z]),
+            ms(~U[2026-09-23 20:00:00Z]),
+            ms(~U[2026-09-23 23:30:00Z]),
+            # 23:59:59.999 ET is still 09-23 in ET but past the close.
+            ms(~U[2026-09-24 03:59:59.999Z])
+          ] do
+        refute in_session?(f, at), "#{DateTime.from_unix!(at, :millisecond)} counted"
+      end
+    end
+
+    test "a post-market print first thing on a new day leaves the VWAP alone" do
+      f =
+        F.new()
+        |> trade("100.00", @t0, "100")
+        |> trade("1.00", ms(~U[2026-09-24 11:00:00Z]), "500")
+
+      assert f.vwap_date == ~D[2026-09-23]
+      assert f.vwap_v == 100.0
+    end
+
+    test "VWAP deviation is reported until ET midnight, not UTC midnight" do
+      # A sized post-market print at 23:59 ET keeps last_trade fresh
+      # without touching the VWAP.
+      late = ms(~U[2026-09-24 03:59:00Z])
+      f = F.new() |> trade("100.00", @t0, "100") |> trade("101.00", late, "1")
+
+      assert F.to_snapshot(f, ms(~U[2026-09-24 03:59:29.999Z]))["run_poly_vwap_dev_bps"]
+
+      f = trade(f, "101.00", ms(~U[2026-09-24 04:00:00Z]))
+      refute Map.has_key?(F.to_snapshot(f, ms(~U[2026-09-24 04:00:00Z])), "run_poly_vwap_dev_bps")
+    end
+
+    test "a late earlier-session print between live ones doesn't reset or evict today" do
+      yesterday = @t0 - 86_400_000
+
+      f =
+        F.new()
+        |> trade("100.00", @t0, "100")
+        |> trade("50.00", yesterday, "1000")
+        |> trade("102.00", @t0 + 1_000, "100")
+
+      assert f.vwap_date == ~D[2026-09-23]
+      assert f.vwap_v == 200.0
+      assert {_, _, ~D[2026-09-23], _, _} = f.et_day
+    end
+
+    # The old per-trade classifier, kept here as the reference: the
+    # cached version must agree with it on every print, including late
+    # ones and ones that straddle a DST switch.
+    defp reference_session_date(at) do
+      {:ok, et} =
+        at |> DateTime.from_unix!(:millisecond) |> DateTime.shift_zone("America/New_York")
+
+      t = Time.new!(et.hour, et.minute, et.second)
+
+      if Time.compare(t, ~T[09:30:00]) != :lt and Time.compare(t, ~T[16:00:00]) == :lt,
+        do: DateTime.to_date(et)
+    end
+
+    defp reference_fold({date, v}, at, size) do
+      case reference_session_date(at) do
+        nil -> {date, v}
+        ^date -> {date, v + size}
+        d -> if is_nil(date) or Date.compare(d, date) == :gt, do: {d, size}, else: {date, v}
+      end
+    end
+
+    test "agrees with the per-trade zone conversion on a jittered stream across DST" do
+      :rand.seed(:exsss, {1, 2, 3})
+
+      for start <- [~U[2026-03-05 00:00:00Z], ~U[2026-10-29 00:00:00Z]] do
+        base = ms(start)
+        # ~5 days forward with mostly-increasing times and some late prints.
+        stamps =
+          Enum.map(0..3_000, fn i ->
+            at = base + div(i * 5 * 86_400_000, 3_000)
+            if :rand.uniform(10) == 1, do: at - :rand.uniform(2 * 86_400_000), else: at
+          end)
+
+        Enum.reduce(stamps, {F.new(), {nil, 0.0}}, fn at, {f, ref} ->
+          f = trade(f, "100.00", at, "1")
+          ref = reference_fold(ref, at, 1.0)
+          assert {f.vwap_date, f.vwap_v} == ref, "diverged at #{at}"
+          {f, ref}
+        end)
+      end
+    end
+  end
+
   describe "volume" do
     defp bars(f, volumes) do
       volumes

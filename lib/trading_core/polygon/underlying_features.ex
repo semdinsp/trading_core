@@ -61,6 +61,19 @@ defmodule TradingCore.Polygon.UnderlyingFeatures do
   holds a sample at or before the window start and that sample is not
   more than 30s older than it — a gap in the feed yields no value
   rather than a return measured over a silently longer window.
+
+  ## ET session check without a zone conversion per trade
+
+  The VWAP needs each sized trade's ET date and whether it falls in the
+  09:30-16:00 ET regular session. A tzdata lookup costs ~50µs, which at
+  the open (thousands of prints a second per symbol) was most of
+  `PolygonRelay`'s time in trading_system. So the struct caches the UTC
+  bounds of one ET calendar day (`et_day`): its midnight-to-midnight
+  range, its date, and its 09:30/16:00 instants, all as unix ms. A trade
+  inside that range is classified by integer comparison; only a trade
+  outside it (about once a day per symbol) pays for the conversions,
+  which are computed for that trade's own date, so DST days get their
+  own offsets. `to_snapshot/2` reads the same cache for today's ET date.
   """
 
   @fresh_ms 30_000
@@ -71,6 +84,7 @@ defmodule TradingCore.Polygon.UnderlyingFeatures do
   @ema_tau_ms 10_000
   @volume_history 20
   @min_volume_history 5
+  @et_zone "America/New_York"
 
   defstruct quote: nil,
             quote_at: nil,
@@ -83,6 +97,7 @@ defmodule TradingCore.Polygon.UnderlyingFeatures do
             vwap_date: nil,
             vwap_pv: 0.0,
             vwap_v: 0.0,
+            et_day: nil,
             bar_volume: nil,
             bar_at: nil,
             prior_bars: []
@@ -256,7 +271,9 @@ defmodule TradingCore.Polygon.UnderlyingFeatures do
   defp accumulate_vwap(f, _price, _size, nil), do: f
 
   defp accumulate_vwap(f, price, size, %DateTime{} = ts) do
-    case regular_session_date(ts) do
+    {session_date, f} = regular_session_date(f, DateTime.to_unix(ts, :millisecond))
+
+    case session_date do
       nil ->
         f
 
@@ -274,19 +291,56 @@ defmodule TradingCore.Polygon.UnderlyingFeatures do
 
   defp accumulate_vwap(f, _price, _size, _ts), do: f
 
-  # ET trading date if `ts` falls in 09:30-16:00 ET, else nil.
-  # Pre/post-market prints are excluded so the VWAP matches the one a
-  # chart would show for the regular session.
-  defp regular_session_date(ts) do
-    case DateTime.shift_zone(ts, "America/New_York") do
-      {:ok, et} ->
-        t = Time.new!(et.hour, et.minute, et.second)
+  # ET trading date if `ms` falls in 09:30-16:00 ET, else nil, plus the
+  # struct with its `et_day` cache refreshed if this trade fell outside
+  # it. Pre/post-market prints are excluded so the VWAP matches the one a
+  # chart would show for the regular session. The session is [09:30,
+  # 16:00) to the millisecond, the same as the whole-second compare this
+  # replaced (16:00:00.000 is out, 15:59:59.999 is in).
+  defp regular_session_date(f, ms) do
+    case et_day_for(f.et_day, ms) do
+      nil ->
+        {nil, f}
 
-        if Time.compare(t, ~T[09:30:00]) != :lt and Time.compare(t, ~T[16:00:00]) == :lt,
-          do: DateTime.to_date(et)
+      {_start, _stop, date, open, close} = day ->
+        session_date = if ms >= open and ms < close, do: date
+        {session_date, %{f | et_day: newer_day(f.et_day, day)}}
+    end
+  end
 
-      _ ->
-        nil
+  # A late print from an earlier day is classified with its own day's
+  # bounds but doesn't evict the current day from the cache, so a replay
+  # interleaved with live prints can't make every trade a cache miss.
+  defp newer_day({start, _, _, _, _} = cached, {new_start, _, _, _, _}) when new_start < start,
+    do: cached
+
+  defp newer_day(_cached, day), do: day
+
+  defp et_day_for({start, stop, _, _, _} = day, ms) when ms >= start and ms < stop, do: day
+  defp et_day_for(_cached, ms), do: build_et_day(ms)
+
+  # {midnight_ms, next_midnight_ms, date, open_ms, close_ms} for the ET
+  # calendar day containing `ms`, or nil if the zone lookup fails. US DST
+  # switches at 02:00, so midnight, 09:30 and 16:00 always exist exactly
+  # once and each is converted with that date's own offset.
+  defp build_et_day(ms) do
+    with {:ok, utc} <- DateTime.from_unix(ms, :millisecond),
+         {:ok, et} <- DateTime.shift_zone(utc, @et_zone),
+         date = DateTime.to_date(et),
+         {:ok, start} <- et_ms(date, ~T[00:00:00]),
+         {:ok, stop} <- et_ms(Date.add(date, 1), ~T[00:00:00]),
+         {:ok, open} <- et_ms(date, ~T[09:30:00]),
+         {:ok, close} <- et_ms(date, ~T[16:00:00]) do
+      {start, stop, date, open, close}
+    else
+      _ -> nil
+    end
+  end
+
+  defp et_ms(date, time) do
+    case DateTime.new(date, time, @et_zone) do
+      {:ok, dt} -> {:ok, DateTime.to_unix(dt, :millisecond)}
+      _ -> :error
     end
   end
 
@@ -294,18 +348,21 @@ defmodule TradingCore.Polygon.UnderlyingFeatures do
   # print, report nothing rather than a deviation from a stale session.
   defp vwap_dev_bps(%{vwap_v: v}, _now) when v <= 0, do: nil
 
-  defp vwap_dev_bps(%{vwap_pv: pv, vwap_v: v, last_trade: last, vwap_date: date}, now) do
-    if date == et_date(now) do
+  defp vwap_dev_bps(%{vwap_pv: pv, vwap_v: v, last_trade: last, vwap_date: date} = f, now) do
+    if date == et_date(f.et_day, now) do
       vwap = pv / v
       (last - vwap) / vwap * 10_000
     end
   end
 
-  defp et_date(now_ms) do
-    now_ms
-    |> DateTime.from_unix!(:millisecond)
-    |> DateTime.shift_zone!("America/New_York")
-    |> DateTime.to_date()
+  # to_snapshot/2 can't write the cache back, so it only reads it: a
+  # `now` on the cached day (the normal case: a fresh last trade put it
+  # there) costs nothing, anything else converts once.
+  defp et_date(day, now_ms) do
+    case et_day_for(day, now_ms) do
+      {_, _, date, _, _} -> date
+      nil -> nil
+    end
   end
 
   defp rel_volume(%{prior_bars: prior}) when length(prior) < @min_volume_history, do: nil
