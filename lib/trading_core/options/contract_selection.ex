@@ -28,8 +28,9 @@ defmodule TradingCore.Options.ContractSelection do
   also a single process shared by everything in an app, so an unbounded
   probe loop blocks every other hub call behind it. The strike is
   therefore ROUNDED to the underlying's known grid (`strike_increment/1`)
-  and confirmed with one resolve, and the candidate list is short
-  (at most 5).
+  and confirmed with one resolve, and the candidate list is short:
+  at most 5 for a measured symbol, at most 11 for an unmeasured one
+  (the coarser-grid fallback below).
 
   The increments are a real assumption, verified against IBKR on
   2026-09-20 for the liquid monthlies:
@@ -66,6 +67,12 @@ defmodule TradingCore.Options.ContractSelection do
                      211/212/213 not found;
                      20261218 P 212, 20270115 P 212 not found  -> 5.0
 
+  and on 2026-12-15 by trading_options_sim, after every candidate on the
+  price-based $1 guess (22/23/24) failed:
+
+      WRBY  ($22.5)  20270115 P 22.5, 20270319 P 22.5 ok;
+                     no 20270219 expiry                         -> 2.5
+
   To measure a grid, probe a strike that is on the candidate grid but
   not on the next coarser one; a hit on a multiple of both proves
   nothing.
@@ -93,15 +100,24 @@ defmodule TradingCore.Options.ContractSelection do
   a $10 grid while SMH at the same price trades $5 is why $200+ guesses
   10, not 5. With no spot, the guess is the old flat `1.0`.
 
-  Where the guess can still miss:
+  The guess can still be too fine:
 
     * Under $25, `1.0` covers $0.50 and $1 grids but not a $2.50 one
-      (17.5, 20, 22.5): a rounded 21 misses, though its neighbour 20 hits;
-      a rounded 23 misses along with both neighbours.
+      (17.5, 20, 22.5): a rounded 23 misses along with both neighbours.
+      WRBY did exactly that before it was measured.
     * Some very high-priced names list only every $25 or $50. A `10.0`
       guess lands on those only when it happens to be a multiple.
 
-  Measure the symbol and add it to the table in either case.
+  So for an unmeasured symbol only, `candidates/4` ends the list with the
+  target rounded to the next two coarser grids of `@coarser_grids`
+  ($1 → $2.50 then $5; $5 → $10 then $25; $10 → $25 then $50), on each
+  expiry. They come last, so they cost probes only when everything
+  before them has missed. A symbol the guessed grid already resolves
+  gets the same contract it got before. Measured symbols get no fallback
+  at all: their grid is known, and the extra probes would only burn 10s
+  each on a missing month. Measure the symbol and add it to the table
+  anyway; the fallback trades ATM precision and up to six more misses
+  for not failing outright.
 
   ## Expiry
 
@@ -160,7 +176,10 @@ defmodule TradingCore.Options.ContractSelection do
     "XLE" => 1.0,
     # $5, probed 2026-10-05; see the moduledoc. Not left to the price
     # guess, which would say $10 at this price.
-    "RSP" => 5.0
+    "RSP" => 5.0,
+    # $2.50, probed 2026-12-15 at ~$22.5; see the moduledoc. The $1
+    # price guess probed only unlisted 22/23/24.
+    "WRBY" => 2.5
   }
   @default_increment 1.0
 
@@ -168,6 +187,12 @@ defmodule TradingCore.Options.ContractSelection do
   # table; see "Unmeasured symbols" in the moduledoc.
   @price_tiers [{25, 1.0}, {200, 5.0}]
   @top_tier_increment 10.0
+
+  # Common exchange strike grids, finest first. An unmeasured symbol's
+  # fallback probes round to the next @coarser_steps of these above its
+  # guessed increment; see "Unmeasured symbols" in the moduledoc.
+  @coarser_grids [2.5, 5.0, 10.0, 25.0, 50.0]
+  @coarser_steps 2
 
   @default_dte_target 45
 
@@ -183,6 +208,11 @@ defmodule TradingCore.Options.ContractSelection do
   on it almost always means the month is missing; trying neighbours on a
   missing month first would spend 30s learning nothing.
 
+  For a symbol not in the strike table, the list then ends with the
+  target rounded to the next two coarser grids ($1 → $2.50, $5), each on
+  every expiry in order, skipping any contract already listed. See
+  "Unmeasured symbols" in the moduledoc.
+
   For `"fixed_strike"`, it's the one literal contract, and `spot` is
   ignored (it may be `nil`).
 
@@ -197,19 +227,25 @@ defmodule TradingCore.Options.ContractSelection do
          {:ok, expiries} <- expiry_candidates(config, today),
          :ok <- check_spot(spot) do
       increment = strike_increment(symbol, spot)
-      rounded = round_to_grid(spot + offset, increment)
+      target = spot + offset
+      rounded = round_to_grid(target, increment)
       [first | _] = expiries
 
       neighbours =
         [rounded + increment, rounded - increment]
         |> Enum.map(&{first, Float.round(&1, 2)})
 
+      coarser =
+        for grid <- fallback_grids(symbol, increment),
+            expiry <- expiries,
+            do: {expiry, round_to_grid(target, grid)}
+
       # A strike at or below zero can't be listed, and each probe of one
       # costs a 10s miss (a cheap underlying with a large negative
       # offset). Dropping them never changes which contract resolves; an
       # empty list means :no_listed_contract to the caller.
       contracts =
-        (Enum.map(expiries, &{&1, rounded}) ++ neighbours)
+        (Enum.map(expiries, &{&1, rounded}) ++ neighbours ++ coarser)
         |> Enum.uniq()
         |> Enum.filter(fn {_expiry, strike} -> strike > 0 end)
         |> Enum.map(fn {expiry, strike} -> %{expiry: expiry, strike: strike, right: right} end)
@@ -316,6 +352,17 @@ defmodule TradingCore.Options.ContractSelection do
   end
 
   defp price_increment(_spot), do: @default_increment
+
+  # Measured symbols have a known grid and get no fallback.
+  defp fallback_grids(symbol, increment) do
+    if Map.has_key?(@strike_increments, symbol) do
+      []
+    else
+      @coarser_grids
+      |> Enum.filter(&(&1 > increment))
+      |> Enum.take(@coarser_steps)
+    end
+  end
 
   defp third_friday?(date), do: Date.day_of_week(date) == 5 and date.day in 15..21
 
