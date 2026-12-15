@@ -114,7 +114,8 @@ defmodule TradingCore.Options.ContractSelectionTest do
             {"MU", 10.0},
             {"TLT", 1.0},
             {"XLE", 1.0},
-            {"RSP", 5.0}
+            {"RSP", 5.0},
+            {"WRBY", 2.5}
           ] do
         assert CS.strike_increment(symbol) == increment
         assert CS.strike_increment(symbol, 3.0) == increment
@@ -224,6 +225,72 @@ defmodule TradingCore.Options.ContractSelectionTest do
       assert [{@feb, 240.0} | _] = pairs(CS.candidates("ZZZZ", atm(), 236.0, @today))
       assert [{@feb, 85.0} | _] = pairs(CS.candidates("ZZZZ", atm(), 83.0, @today))
       assert [{@feb, 12.0} | _] = pairs(CS.candidates("ZZZZ", atm(), 12.3, @today))
+    end
+
+    test "WRBY probes its measured $2.50 grid and nothing coarser" do
+      # 2026-12-15: 22.5P listed on Jan and Mar 2027; 22/23/24 were the $1
+      # guess's unlisted strikes.
+      assert pairs(CS.candidates("WRBY", atm(%{"right" => "P"}), 22.6, @today)) == [
+               {@feb, 22.5},
+               {@mar, 22.5},
+               {@apr, 22.5},
+               {@feb, 25.0},
+               {@feb, 20.0}
+             ]
+    end
+
+    test "an unmeasured symbol under $25 falls back to $2.50, then $5, on every expiry" do
+      # The WRBY case before it was measured: 23 on the $1 guess, then
+      # 22.5 on a $2.50 grid, then 25 on a $5 grid.
+      assert pairs(CS.candidates("ZZZZ", atm(), 22.6, @today)) == [
+               {@feb, 23.0},
+               {@mar, 23.0},
+               {@apr, 23.0},
+               {@feb, 24.0},
+               {@feb, 22.0},
+               {@feb, 22.5},
+               {@mar, 22.5},
+               {@apr, 22.5},
+               {@feb, 25.0},
+               {@mar, 25.0},
+               {@apr, 25.0}
+             ]
+    end
+
+    test "the fallback adds no strike the list already has" do
+      # 20.2: $1 -> 20, $2.50 -> 20, $5 -> 20. Nothing to add.
+      assert pairs(CS.candidates("ZZZZ", atm(), 20.2, @today)) ==
+               [{@feb, 20.0}, {@mar, 20.0}, {@apr, 20.0}, {@feb, 21.0}, {@feb, 19.0}]
+    end
+
+    test "coarser tiers fall back two grids up" do
+      # $5 guess at 83 -> 85; $10 -> 80 (Feb 80 is already the down
+      # neighbour); $25 -> 75.
+      assert {:ok, contracts} = CS.candidates("ZZZZ", atm(), 83.0, @today)
+
+      assert contracts |> Enum.drop(5) |> Enum.map(&{&1.expiry, &1.strike}) ==
+               [{@mar, 80.0}, {@apr, 80.0}, {@feb, 75.0}, {@mar, 75.0}, {@apr, 75.0}]
+
+      # $10 guess at 1,512 -> 1,510; $25 and $50 both -> 1,500, whose Feb
+      # contract is already the down neighbour.
+      assert {:ok, contracts} = CS.candidates("ZZZZ", atm(), 1512.0, @today)
+
+      assert contracts |> Enum.drop(5) |> Enum.map(&{&1.expiry, &1.strike}) ==
+               [{@mar, 1500.0}, {@apr, 1500.0}]
+    end
+
+    test "a measured symbol never gets the fallback" do
+      for {symbol, spot} <- [{"SPY", 768.0}, {"XLF", 53.3}, {"TLT", 78.3}, {"WRBY", 23.9}] do
+        assert {:ok, contracts} = CS.candidates(symbol, atm(), spot, @today)
+        assert length(contracts) == 5
+      end
+    end
+
+    test "the fallback never makes a list longer than 11" do
+      for spot <- Enum.map(1..3000, &(&1 / 10)) do
+        assert {:ok, contracts} = CS.candidates("ZZZZ", atm(), spot, @today)
+        assert length(contracts) <= 11
+      end
     end
 
     test "strikes at or below zero are never probed" do
