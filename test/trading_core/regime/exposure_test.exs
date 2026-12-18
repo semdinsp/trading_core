@@ -52,7 +52,11 @@ defmodule TradingCore.Regime.ExposureTest do
       assert Decimal.equal?(r, 5)
 
       assert {:ok, r, :stop} =
-               Exposure.risk_per_unit(%{stop_price: d("2.5"), base_price: d("2"), multiplier: 100})
+               Exposure.risk_per_unit(%{
+                 stop_price: d("2.5"),
+                 base_price: d("2"),
+                 multiplier: 100
+               })
 
       assert Decimal.equal?(r, 50)
     end
@@ -107,7 +111,11 @@ defmodule TradingCore.Regime.ExposureTest do
                })
 
       assert {:error, :missing_risk_input} =
-               Exposure.risk_per_unit(%{stop_price: d("95"), base_price: d("100"), multiplier: ""})
+               Exposure.risk_per_unit(%{
+                 stop_price: d("95"),
+                 base_price: d("100"),
+                 multiplier: ""
+               })
 
       assert {:error, :missing_risk_input} =
                Exposure.risk_per_unit(%{stop_price: Decimal.new("NaN"), base_price: d("100")})

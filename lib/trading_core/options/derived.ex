@@ -87,10 +87,10 @@ defmodule TradingCore.Options.Derived do
     priced? = is_number(price) and price > 0
 
     lambda =
-      priced? and is_number(delta) and is_number(underlying) && delta * underlying / price
+      (priced? and is_number(delta) and is_number(underlying)) && delta * underlying / price
 
     [
-      {"run_theta_pct", priced? and is_number(theta_per_day) && theta_per_day / price * 100},
+      {"run_theta_pct", (priced? and is_number(theta_per_day)) && theta_per_day / price * 100},
       {"run_lambda", lambda},
       {"run_premium_daily_vol", premium_daily_vol(implied_vol, lambda)}
     ]
