@@ -34,6 +34,9 @@ defmodule TradingCore.TradingSessions do
   take one also accept the atom form (`sessions/0`) and the names used
   before December 2026 (`normalize/1`).
 
+  `segment/2` names the part of the week an instant falls in (pre-market,
+  post-market, overnight, weekend).
+
   This is the single copy of these rules. trading_live, trading_system and
   trading_options_sim each kept their own copy until 0.4.30; all three had
   the early-close gap above. trading_hub and ib_portfolio each kept their
@@ -47,6 +50,25 @@ defmodule TradingCore.TradingSessions do
 
   @type policy :: String.t()
   @type session_atom :: :regular_hours | :extended_23_5 | :trading_24_7
+
+  @typedoc """
+  The part of IBKR's US-stock trading week an instant falls in
+  (`segment/2`):
+
+    * `:regular`: the exchange session, 09:30–16:00 ET, or to the early
+      close.
+    * `:pre_market`: 04:00–09:30 ET on an Extended trade date.
+    * `:post_market`: from the regular close to 20:00 ET, or to four hours
+      after an early close.
+    * `:overnight`: 20:00–03:50 ET on an Extended trade date, from Sunday
+      21:00.
+    * `:weekend`: open only under 24/7 Trading, Fri 20:00 to Sun 21:00 ET.
+    * `:closed`: none of these, e.g. the 03:50–04:00 pause, a holiday trade
+      date, or after post-market on an early-close day.
+
+  The first four together are Extended (23/5); adding `:weekend` gives 24/7.
+  """
+  @type segment :: :regular | :pre_market | :post_market | :overnight | :weekend | :closed
 
   @policies ~w(regular_hours extended_23_5 trading_24_7)
   @sessions [:regular_hours, :extended_23_5, :trading_24_7]
@@ -75,6 +97,10 @@ defmodule TradingCore.TradingSessions do
   @post_market_seconds 4 * 3600
   @extended_sunday_open ~T[21:00:00]
   @overnight_pause {~T[03:50:00], ~T[04:00:00]}
+  @pre_market_open ~T[04:00:00]
+  @regular_open ~T[09:30:00]
+
+  @segments [:regular, :pre_market, :post_market, :overnight, :weekend, :closed]
 
   @doc "Every valid policy value, narrowest first."
   @spec policies() :: [policy()]
@@ -219,6 +245,34 @@ defmodule TradingCore.TradingSessions do
     end
   end
 
+  @doc "Every `t:segment/0`, in the order of a weekday from the open."
+  @spec segments() :: [segment()]
+  def segments, do: @segments
+
+  @doc """
+  Which part of the trading week `now` falls in for `session`. See
+  `t:segment/0`. It agrees with `window_open?/4`:
+
+    * `:regular` exactly when `regular_open?/2`
+    * not `:closed` and not `:weekend` exactly when Extended (23/5) is open
+    * not `:closed` exactly when 24/7 is open
+
+  A disabled or non-US session is `:regular` or `:closed`.
+
+  Replaces trading_pairs' `Market.TradingSessions.segment/2` (strings,
+  with no early-close or `:closed` case) and trading_signal's
+  `MarketSession.us_equity_session/1`.
+  """
+  @spec segment(Session.t(), DateTime.t()) :: segment()
+  def segment(%Session{} = session, %DateTime{} = now) do
+    cond do
+      MarketHours.open?(session, now) -> :regular
+      window_open?("extended_23_5", session, now) -> extended_part(local(now))
+      window_open?("trading_24_7", session, now) -> :weekend
+      true -> :closed
+    end
+  end
+
   @doc """
   Whether IBKR accepts `order` in `session` outside regular hours. A
   regular session (or `nil`) is always `:ok`. A wider one needs:
@@ -331,6 +385,18 @@ defmodule TradingCore.TradingSessions do
 
     Time.compare(time, @trade_date_rollover) == :lt and
       Time.compare(time, post_market_end(session, DateTime.to_date(local))) != :lt
+  end
+
+  # Only reached when Extended is open and regular hours aren't.
+  defp extended_part(local) do
+    time = DateTime.to_time(local)
+
+    cond do
+      Time.compare(time, @trade_date_rollover) != :lt -> :overnight
+      Time.compare(time, @pre_market_open) == :lt -> :overnight
+      Time.compare(time, @regular_open) == :lt -> :pre_market
+      true -> :post_market
+    end
   end
 
   defp local(now), do: DateTime.shift_zone!(now, @timezone)

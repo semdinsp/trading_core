@@ -379,6 +379,54 @@ defmodule TradingCore.TradingSessionsTest do
     end
   end
 
+  describe "segment/2" do
+    defp seg(date, time, session \\ @session),
+      do: TradingSessions.segment(session, et(date, time))
+
+    test "a normal weekday" do
+      assert seg(~D[2026-12-15], ~T[02:00:00]) == :overnight
+      assert seg(~D[2026-12-15], ~T[03:55:00]) == :closed
+      assert seg(~D[2026-12-15], ~T[04:00:00]) == :pre_market
+      assert seg(~D[2026-12-15], ~T[09:29:00]) == :pre_market
+      assert seg(~D[2026-12-15], ~T[09:30:00]) == :regular
+      assert seg(~D[2026-12-15], ~T[16:00:00]) == :post_market
+      assert seg(~D[2026-12-15], ~T[19:59:00]) == :post_market
+      assert seg(~D[2026-12-15], ~T[20:00:00]) == :overnight
+    end
+
+    test "the weekend" do
+      assert seg(~D[2026-12-18], ~T[20:00:00]) == :weekend
+      assert seg(~D[2026-12-19], ~T[12:00:00]) == :weekend
+      assert seg(~D[2026-12-20], ~T[20:30:00]) == :weekend
+      assert seg(~D[2026-12-20], ~T[21:00:00]) == :overnight
+    end
+
+    test "an early close and a holiday" do
+      assert seg(~D[2026-12-24], ~T[12:59:00]) == :regular
+      assert seg(~D[2026-12-24], ~T[13:00:00]) == :post_market
+      assert seg(~D[2026-12-24], ~T[16:59:00]) == :post_market
+      assert seg(~D[2026-12-24], ~T[17:00:00]) == :closed
+      assert seg(~D[2026-12-24], ~T[21:00:00]) == :closed
+      assert seg(~D[2026-12-25], ~T[12:00:00]) == :closed
+      # The weekend after Christmas trades for Monday the 28th.
+      assert seg(~D[2026-12-26], ~T[12:00:00]) == :weekend
+    end
+
+    test "a disabled or non-US session" do
+      off = %Session{@session | enabled: false}
+      assert seg(~D[2026-12-15], ~T[10:00:00], off) == :closed
+
+      lse = %Session{@session | market: "LSE"}
+      assert seg(~D[2026-12-15], ~T[10:00:00], lse) == :regular
+      assert seg(~D[2026-12-15], ~T[17:00:00], lse) == :closed
+    end
+
+    test "segments/0 lists every value" do
+      assert TradingSessions.segments() ==
+               [:regular, :pre_market, :post_market, :overnight, :weekend, :closed]
+    end
+  end
+
   describe "invariants" do
     # Any minute from 2026-01-01 through 2028-12-31, covering every holiday
     # and early close on the calendar.
@@ -394,6 +442,20 @@ defmodule TradingCore.TradingSessionsTest do
 
         if regular, do: assert(extended)
         if extended, do: assert(all_week)
+      end
+    end
+
+    property "segment/2 agrees with the windows" do
+      check all(minute <- integer(0..@minutes), max_runs: 2_000) do
+        now = DateTime.add(@start, minute * 60, :second)
+        segment = TradingSessions.segment(@session, now)
+
+        assert segment == :regular == TradingSessions.regular_open?(@session, now)
+
+        assert segment not in [:closed, :weekend] ==
+                 TradingSessions.window_open?("extended_23_5", @session, now)
+
+        assert segment != :closed == TradingSessions.window_open?("trading_24_7", @session, now)
       end
     end
 
