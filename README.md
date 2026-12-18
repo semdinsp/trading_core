@@ -14,6 +14,12 @@ strategies are evaluated — `trading_system`'s paper simulator and
   next-close/etc), extracted from `TradingSystem.Trading.MarketHour`.
   Operates on a plain struct, not an Ecto schema — each consuming app owns
   its own session data independently and builds a `Session` from it.
+- `TradingCore.TradingSessions` — IBKR's three order sessions (Regular,
+  Extended 23/5, 24/7): when each is open (holidays, early closes, the
+  overnight pause), trade dates, which orders IBKR accepts outside regular
+  hours, and the TWS `outsideRth`/`includeOvernight` flags. Replaces the
+  copies trading_live, trading_system and trading_options_sim kept, and
+  the order checks in trading_hub and ib_portfolio.
 - `TradingCore.ExchangeSessions` — lookup helper mapping an exchange string
   to a session name, given a caller-supplied mapping (each app owns its own
   map/table, not a shared hardcoded one).
