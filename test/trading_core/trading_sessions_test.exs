@@ -213,6 +213,79 @@ defmodule TradingCore.TradingSessionsTest do
                et(~D[2026-12-14], ~T[16:00:00])
     end
 
+    test "is nil when the trade date doesn't trade" do
+      # Extended: Saturday and Sunday before 20:00 belong to weekend dates.
+      assert TradingSessions.trade_date_end(
+               "extended_23_5",
+               @session,
+               et(~D[2026-12-20], ~T[19:45:00])
+             ) ==
+               nil
+
+      assert TradingSessions.trade_date_end(
+               "extended_23_5",
+               @session,
+               et(~D[2026-12-25], ~T[12:00:00])
+             ) ==
+               nil
+
+      # Regular: after Friday's close there's no close until Monday's day.
+      assert TradingSessions.trade_date_end(
+               "regular_hours",
+               @session,
+               et(~D[2026-12-18], ~T[17:00:00])
+             ) ==
+               nil
+
+      assert TradingSessions.trade_date_end(
+               "regular_hours",
+               @session,
+               et(~D[2026-12-20], ~T[17:00:00])
+             ) ==
+               et(~D[2026-12-21], ~T[16:00:00])
+
+      refute TradingSessions.before_trade_date_end?(
+               "extended_23_5",
+               @session,
+               et(~D[2026-12-20], ~T[19:45:00]),
+               30
+             )
+
+      refute TradingSessions.before_trade_date_end?(
+               "regular_hours",
+               @session,
+               et(~D[2026-12-19], ~T[15:45:00]),
+               30
+             )
+    end
+
+    test "a disabled session never opens or ends" do
+      off = %Session{@session | enabled: false}
+      refute TradingSessions.window_open?("trading_24_7", off, et(~D[2026-12-14], ~T[18:00:00]))
+
+      assert TradingSessions.trade_date_end(
+               "extended_23_5",
+               off,
+               et(~D[2026-12-14], ~T[18:00:00])
+             ) == nil
+    end
+
+    test "days_of_week limits the wider sessions' trade dates" do
+      mon_to_thu = %Session{@session | days_of_week: [1, 2, 3, 4]}
+
+      refute TradingSessions.window_open?(
+               "extended_23_5",
+               mon_to_thu,
+               et(~D[2026-12-18], ~T[06:00:00])
+             )
+
+      assert TradingSessions.window_open?(
+               "extended_23_5",
+               mon_to_thu,
+               et(~D[2026-12-17], ~T[06:00:00])
+             )
+    end
+
     test "before_trade_date_end?/5 is the minutes before the end" do
       before? = fn date, time, minutes ->
         TradingSessions.before_trade_date_end?("extended_23_5", @session, et(date, time), minutes)

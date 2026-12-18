@@ -129,6 +129,7 @@ defmodule TradingCore.TradingSessions do
   def window_open?(policy, %Session{} = session, %DateTime{} = now, opts \\ []) do
     cond do
       MarketHours.open?(session, now) -> true
+      not session.enabled -> false
       regular_only?(session, opts) -> false
       true -> wider_session_open?(normalize(policy), session, now)
     end
@@ -161,18 +162,37 @@ defmodule TradingCore.TradingSessions do
   a non-US session) this is `TradingCore.MarketHours.next_close/2`
   instead. It can be earlier than `now`: on an early-close day between
   17:00 and 20:00 it is that day's 17:00.
+
+  `nil` when there is nothing to end: a disabled session, or a trade date
+  (or, for the regular session, a close) that falls on a weekend, a
+  holiday or a day outside `session.days_of_week`. A 24/7 weekend trade
+  date has already rolled on to Monday.
   """
   @spec trade_date_end(term(), Session.t(), DateTime.t(), keyword()) :: DateTime.t() | nil
   def trade_date_end(policy, %Session{} = session, %DateTime{} = now, opts \\ []) do
-    if regular?(policy) or regular_only?(session, opts) do
-      MarketHours.next_close(session, now)
-    else
-      date = trade_date(policy, now)
+    cond do
+      not session.enabled ->
+        nil
 
-      date
-      |> DateTime.new!(post_market_end(session, date), @timezone)
-      |> DateTime.shift_zone!("Etc/UTC")
+      regular?(policy) or regular_only?(session, opts) ->
+        regular_close(session, now)
+
+      true ->
+        date = trade_date(policy, now)
+
+        if trading_trade_date?(session, date) do
+          date
+          |> DateTime.new!(post_market_end(session, date), @timezone)
+          |> DateTime.shift_zone!("Etc/UTC")
+        end
     end
+  end
+
+  # MarketHours.next_close/2 ignores trading days (after Friday's close it
+  # gives Saturday 16:00), so a close on a day that doesn't trade is nil.
+  defp regular_close(session, now) do
+    close = MarketHours.next_close(session, now)
+    if close && MarketHours.today_is_a_trading_day?(session, close), do: close
   end
 
   @doc """
@@ -279,7 +299,7 @@ defmodule TradingCore.TradingSessions do
     local = local(now)
     trade_date = local_trade_date(local)
 
-    weekday?(trade_date) and not holiday?(session, trade_date) and not paused?(local) and
+    trading_trade_date?(session, trade_date) and not paused?(local) and
       not before_sunday_open?(local) and not after_early_post_market?(session, local)
   end
 
@@ -287,7 +307,7 @@ defmodule TradingCore.TradingSessions do
     local = local(now)
     trade_date = local |> local_trade_date() |> roll_to_weekday()
 
-    not holiday?(session, trade_date) and
+    trading_trade_date?(session, trade_date) and
       not (weekday?(DateTime.to_date(local)) and paused?(local)) and
       not after_early_post_market?(session, local)
   end
@@ -332,6 +352,13 @@ defmodule TradingCore.TradingSessions do
   end
 
   defp weekday?(date), do: Date.day_of_week(date) in 1..5
+
+  # A trade date the wider sessions trade for: a weekday in
+  # session.days_of_week that isn't a holiday.
+  defp trading_trade_date?(session, date) do
+    weekday?(date) and Date.day_of_week(date) in session.days_of_week and
+      not holiday?(session, date)
+  end
 
   defp holiday?(session, date) do
     MarketHours.holiday?(session.market, date) or date in (session.extra_holidays || [])
