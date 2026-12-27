@@ -357,6 +357,189 @@ defmodule TradingCore.BacktestTimeRulesTest do
     end
   end
 
+  describe "reentry_cooldown_after_loss_seconds" do
+    @after_loss "reentry_cooldown_after_loss_seconds"
+
+    # One run entered at 101 at 10:01 and rule-exited at `exit_price` at
+    # 10:06 (the 10:05 close of 99 triggers it), then 101 again.
+    defp exit_at_price_bars(exit_price) do
+      minutes(@thu, ~T[10:00:00], ~T[10:04:00], 101) ++
+        [bar(@thu, ~T[10:05:00], 99), bar(@thu, ~T[10:06:00], exit_price)] ++
+        minutes(@thu, ~T[10:07:00], ~T[10:40:00], 101)
+    end
+
+    test "rest_of_session blocks the loss's date and allows the next" do
+      # Stopped out on the 10:05 close, filled at 99.5 on the 10:06 open.
+      bars =
+        minutes(@thu, ~T[10:00:00], ~T[10:04:00], 101) ++
+          minutes(@thu, ~T[10:05:00], ~T[10:06:00], "99.5") ++
+          minutes(@thu, ~T[10:07:00], ~T[10:20:00], 101) ++
+          minutes(@fri, ~T[10:00:00], ~T[10:05:00], 101)
+
+      assert {:ok, [first, second]} =
+               run(stop_strategy(%{@after_loss => "rest_of_session"}), bars)
+
+      assert first.exit_reason == "stopped_out"
+      assert Decimal.lt?(first.pnl, 0)
+      assert second.entry_at == et(@fri, ~T[10:00:00])
+    end
+
+    test "an integer replaces the plain cooldown, longer or shorter" do
+      # With no wait, the first signal after the exit fills 120 s later.
+      for {after_loss, waited} <- [{900, 900}, {180, 180}, {0, 120}] do
+        params = %{"reentry_cooldown_seconds" => 600, @after_loss => after_loss}
+
+        assert {:ok, [first, second | _]} =
+                 run(strategy(%{}, params), exit_at_price_bars(100))
+
+        assert Decimal.equal?(first.pnl, -1)
+        assert DateTime.diff(second.entry_at, first.exit_at) == waited
+      end
+    end
+
+    test "a winning or flat exit uses the plain cooldown" do
+      for {exit_price, pnl} <- [{102, 1}, {101, 0}] do
+        params = %{"reentry_cooldown_seconds" => 600, @after_loss => "rest_of_session"}
+
+        assert {:ok, [first, second | _]} =
+                 run(strategy(%{}, params), exit_at_price_bars(exit_price))
+
+        assert Decimal.equal?(first.pnl, pnl)
+        assert DateTime.diff(second.entry_at, first.exit_at) == 600
+      end
+    end
+
+    test "absent, nil: a loss uses the plain cooldown as before" do
+      plain = strategy(%{}, %{"reentry_cooldown_seconds" => 600})
+      with_nil = strategy(%{}, %{"reentry_cooldown_seconds" => 600, @after_loss => nil})
+      bars = exit_at_price_bars(100)
+
+      assert {:ok, [first, second | _]} = run(plain, bars)
+      assert DateTime.diff(second.entry_at, first.exit_at) == 600
+      assert run(with_nil, bars) == run(plain, bars)
+    end
+
+    test "only the latest exit decides: a later winner clears an earlier loss" do
+      # Thursday's run loses. Friday's wins, so the plain cooldown applies.
+      bars =
+        minutes(@thu, ~T[10:00:00], ~T[10:04:00], 101) ++
+          [bar(@thu, ~T[10:05:00], 99), bar(@thu, ~T[10:06:00], 100)] ++
+          minutes(@fri, ~T[10:00:00], ~T[10:04:00], 101) ++
+          [bar(@fri, ~T[10:05:00], 99), bar(@fri, ~T[10:06:00], 102)] ++
+          minutes(@fri, ~T[10:07:00], ~T[10:20:00], 101)
+
+      assert {:ok, [loss, win, third]} =
+               run(
+                 strategy(%{}, %{
+                   "reentry_cooldown_seconds" => 600,
+                   @after_loss => "rest_of_session"
+                 }),
+                 bars
+               )
+
+      assert Decimal.lt?(loss.pnl, 0)
+      assert Decimal.gt?(win.pnl, 0)
+      assert DateTime.diff(third.entry_at, win.exit_at) == 600
+    end
+
+    test "any exit reason counts, whatever the exit categories" do
+      params = %{
+        "reentry_cooldown_seconds" => 60,
+        "reentry_cooldown_exit_categories" => ["stop_loss"],
+        @after_loss => 900
+      }
+
+      assert {:ok, [first, second | _]} =
+               run(strategy(%{}, params), exit_at_price_bars(100))
+
+      assert first.exit_category == "signal_reversal"
+      assert DateTime.diff(second.entry_at, first.exit_at) == 900
+    end
+
+    test "is per symbol" do
+      strategy = strategy(%{}, %{@after_loss => "rest_of_session"})
+      bars = %{"SPY" => exit_at_price_bars(100), "QQQ" => exit_at_price_bars(102)}
+
+      assert {:ok, runs} = Backtest.run(strategy, bars, @opts)
+      assert Enum.count(runs, &(&1.symbol == "SPY")) == 1
+      assert Enum.count(runs, &(&1.symbol == "QQQ")) == 2
+    end
+
+    test "never delays an exit" do
+      # The second run opens as the 600 s wait ends and exits 120 s later,
+      # sooner than the wait: only entries are held back.
+      bars =
+        minutes(@thu, ~T[10:00:00], ~T[10:04:00], 101) ++
+          [bar(@thu, ~T[10:05:00], 99), bar(@thu, ~T[10:06:00], 100)] ++
+          minutes(@thu, ~T[10:07:00], ~T[10:16:00], 101) ++
+          [bar(@thu, ~T[10:17:00], 99), bar(@thu, ~T[10:18:00], 100)]
+
+      assert {:ok, [first, second]} = run(strategy(%{}, %{@after_loss => 600}), bars)
+      assert DateTime.diff(second.entry_at, first.exit_at) == 600
+      assert second.exit_reason == "rule_exit"
+      assert DateTime.diff(second.exit_at, second.entry_at) == 120
+    end
+
+    test "a short's loss counts" do
+      strategy = strategy(%{"direction" => "short"}, %{@after_loss => 900})
+
+      assert {:ok, [first, second | _]} = run(strategy, exit_at_price_bars(102))
+      assert Decimal.equal?(first.pnl, -1)
+      assert DateTime.diff(second.entry_at, first.exit_at) == 900
+    end
+
+    test "extended sessions roll the trade date at 20:00 ET, regular hours at midnight" do
+      # The loss is at 19:06 on Thursday.
+      bars =
+        minutes(@thu, ~T[19:00:00], ~T[19:04:00], 101) ++
+          [bar(@thu, ~T[19:05:00], 99), bar(@thu, ~T[19:06:00], 100)] ++
+          minutes(@thu, ~T[19:07:00], ~T[23:58:00], 101) ++
+          minutes(@fri, ~T[00:00:00], ~T[00:05:00], 101)
+
+      for {session, reentry} <- [
+            {"extended_23_5", et(@thu, ~T[20:00:00])},
+            {"trading_24_7", et(@thu, ~T[20:00:00])},
+            {"regular_hours", et(@fri, ~T[00:00:00])},
+            {nil, et(@fri, ~T[00:00:00])}
+          ] do
+        strategy =
+          strategy(%{"trading_session" => session}, %{@after_loss => "rest_of_session"})
+
+        assert {:ok, [_loss, second]} = run(strategy, bars)
+        assert second.entry_at == reentry
+      end
+    end
+
+    test "a 24/7 weekend loss counts toward Monday, so it blocks until Monday 20:00 ET" do
+      mon = ~D[2026-10-05]
+
+      bars =
+        minutes(@sat, ~T[10:00:00], ~T[10:04:00], 101) ++
+          [bar(@sat, ~T[10:05:00], 99), bar(@sat, ~T[10:06:00], 100)] ++
+          minutes(@sat, ~T[19:55:00], ~T[20:05:00], 101) ++
+          minutes(mon, ~T[19:55:00], ~T[20:05:00], 101)
+
+      strategy =
+        strategy(%{"trading_session" => "trading_24_7"}, %{@after_loss => "rest_of_session"})
+
+      assert {:ok, [_loss, second]} = run(strategy, bars)
+      assert second.entry_at == et(mon, ~T[20:00:00])
+    end
+
+    test "an extended loss after 20:00 blocks the whole next day" do
+      bars =
+        minutes(@thu, ~T[20:10:00], ~T[20:14:00], 101) ++
+          [bar(@thu, ~T[20:15:00], 99), bar(@thu, ~T[20:16:00], 100)] ++
+          minutes(@fri, ~T[10:00:00], ~T[19:59:00], 101)
+
+      strategy =
+        strategy(%{"trading_session" => "extended_23_5"}, %{@after_loss => "rest_of_session"})
+
+      assert {:ok, [loss]} = run(strategy, bars)
+      assert Decimal.lt?(loss.pnl, 0)
+    end
+  end
+
   describe "exit_category" do
     test "follows trading_system's ExitCategory for each exit reason" do
       assert {:ok, [run]} =
@@ -398,6 +581,12 @@ defmodule TradingCore.BacktestTimeRulesTest do
             {%{}, %{"reentry_cooldown_exit_categories" => []}, :reentry_cooldown_exit_categories},
             {%{}, %{"reentry_cooldown_exit_categories" => ["stopped_out"]},
              :reentry_cooldown_exit_categories},
+            {%{}, %{"reentry_cooldown_after_loss_seconds" => -1},
+             :reentry_cooldown_after_loss_seconds},
+            {%{}, %{"reentry_cooldown_after_loss_seconds" => 1.5},
+             :reentry_cooldown_after_loss_seconds},
+            {%{}, %{"reentry_cooldown_after_loss_seconds" => "600"},
+             :reentry_cooldown_after_loss_seconds},
             {%{}, %{"max_stop_outs_per_day" => "2"}, :max_stop_outs_per_day},
             {%{}, %{"usage_conditions" => %{"trading_hours" => %{"start" => "15:30"}}},
              :trading_hours},

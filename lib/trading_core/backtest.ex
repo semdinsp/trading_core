@@ -46,8 +46,11 @@ defmodule TradingCore.Backtest do
     - Optional time rules, all off when absent: `params["usage_conditions"]["trading_hours"]`,
       `"entry_delay_minutes"`, `"time_box_exit_et"`, `"close_after_hours"`,
       `params["reentry_cooldown_seconds"]` (with
-      `params["reentry_cooldown_exit_categories"]`) and
+      `params["reentry_cooldown_exit_categories"]`),
+      `params["reentry_cooldown_after_loss_seconds"]` and
       `params["max_stop_outs_per_day"]`. See "Strategy time rules" below.
+    - `"trading_session"` — optional; only decides when the trade date
+      rolls over for `"rest_of_session"` (same section).
   - `bars_by_symbol` — `%{"AAPL" => [bar, ...], ...}`, one chronologically
     ordered list per symbol. A bar is
     `%{ts: DateTime.t(), open:, high:, low:, close:, volume: Decimal.t()}`.
@@ -207,8 +210,9 @@ defmodule TradingCore.Backtest do
   ## Strategy time rules
 
   The StrategyVersion time settings live trading honours, replayed the
-  same way. Each is off when absent (`nil`, or `0` for the counts), so a
-  strategy without them backtests exactly as before.
+  same way. Each is off when absent (`nil`, or `0` for the counts, except
+  `reentry_cooldown_after_loss_seconds`), so a strategy without them
+  backtests exactly as before.
 
   Entry side, checked at the fill bar's open (the run's `entry_at`, when
   the order would go in). A signal whose fill falls outside them is
@@ -232,6 +236,18 @@ defmodule TradingCore.Backtest do
     `exit_category` values, e.g. `["stop_loss"]`), only an exit in one of
     those categories starts the cooldown, measured from the latest such
     exit, as trading_system's discovery applies it.
+  - `params["reentry_cooldown_after_loss_seconds"]` — used **instead of**
+    `reentry_cooldown_seconds` when the symbol's latest exit lost money
+    (`pnl` below zero; this replay's `pnl` is before costs). A
+    non-negative integer N waits N seconds from that exit, so `0` allows
+    re-entry at once even with a plain cooldown set.
+    `"rest_of_session"` allows no entry until the symbol's next trade
+    date: the US/Eastern date, or under a top-level `"trading_session"`
+    of `"extended_23_5"`/`"trading_24_7"`,
+    `TradingCore.TradingSessions.trade_date/2`, which rolls over at 20:00
+    ET. Any exit reason counts; `reentry_cooldown_exit_categories` doesn't
+    filter it. After a winning or flat exit the plain cooldown applies
+    unchanged.
   - `params["max_stop_outs_per_day"]` — once a symbol has had N exits with
     `exit_category: "stop_loss"` on the fill's US/Eastern date, no new
     entry on it until the next date, as trading_live's
@@ -601,6 +617,7 @@ defmodule TradingCore.Backtest do
     RoundNumbers,
     RuleEngine,
     Signals,
+    TradingSessions,
     Volatility
   }
 
@@ -1248,6 +1265,8 @@ defmodule TradingCore.Backtest do
            count(Map.get(params, "reentry_cooldown_seconds"), :reentry_cooldown_seconds),
          {:ok, cooldown_categories} <-
            exit_categories(Map.get(params, "reentry_cooldown_exit_categories")),
+         {:ok, loss_cooldown} <-
+           loss_cooldown(Map.get(params, "reentry_cooldown_after_loss_seconds")),
          {:ok, max_stop_outs} <-
            count(Map.get(params, "max_stop_outs_per_day"), :max_stop_outs_per_day) do
       {:ok,
@@ -1259,6 +1278,8 @@ defmodule TradingCore.Backtest do
          close_after_hours: close_after,
          reentry_cooldown_seconds: cooldown,
          reentry_cooldown_exit_categories: cooldown_categories,
+         reentry_cooldown_after_loss: loss_cooldown,
+         trading_session: Map.get(strategy, "trading_session"),
          max_stop_outs_per_day: max_stop_outs
        }}
     end
@@ -1269,6 +1290,15 @@ defmodule TradingCore.Backtest do
   defp count(0, _key), do: {:ok, nil}
   defp count(n, _key) when is_integer(n) and n > 0, do: {:ok, n}
   defp count(_other, key), do: {:error, {:invalid_time_rule, key}}
+
+  # Unlike count/2, 0 is not "off": it replaces the plain cooldown with no
+  # wait after a loss.
+  defp loss_cooldown(nil), do: {:ok, nil}
+  defp loss_cooldown("rest_of_session"), do: {:ok, :rest_of_session}
+  defp loss_cooldown(n) when is_integer(n) and n >= 0, do: {:ok, n}
+
+  defp loss_cooldown(_other),
+    do: {:error, {:invalid_time_rule, :reentry_cooldown_after_loss_seconds}}
 
   # trading_system's ExitCategory.categories/0.
   @exit_categories ~w(
@@ -1339,12 +1369,7 @@ defmodule TradingCore.Backtest do
 
     {delay_elapsed? and budget_left? and in_trading_hours?(at, rules.trading_hours) and
        not time_box_due?(at, rules.time_box_exit_et) and
-       cooled_down?(
-         at,
-         rules.reentry_cooldown_seconds,
-         rules.reentry_cooldown_exit_categories,
-         runs
-       ) and
+       reentry_allowed?(at, rules, runs) and
        stop_outs_under_cap?(at, rules.max_stop_outs_per_day, runs), bounds}
   end
 
@@ -1383,6 +1408,37 @@ defmodule TradingCore.Backtest do
   defp in_trading_hours?(at, %{start: start, end: finish, tz: tz}) do
     local = at |> DateTime.shift_zone!(tz) |> DateTime.to_time()
     Time.compare(local, start) != :lt and Time.compare(local, finish) != :gt
+  end
+
+  # A losing latest exit (runs is newest first) is under the after-loss
+  # rule when one is set; everything else is under the plain cooldown.
+  defp reentry_allowed?(at, %{reentry_cooldown_after_loss: after_loss} = rules, runs) do
+    last = List.first(runs)
+
+    if after_loss != nil and last != nil and Decimal.lt?(last.pnl, 0) do
+      loss_cooldown_elapsed?(at, after_loss, last.exit_at, rules.trading_session)
+    else
+      cooled_down?(
+        at,
+        rules.reentry_cooldown_seconds,
+        rules.reentry_cooldown_exit_categories,
+        runs
+      )
+    end
+  end
+
+  defp loss_cooldown_elapsed?(at, :rest_of_session, exit_at, trading_session),
+    do: trade_date(trading_session, at) != trade_date(trading_session, exit_at)
+
+  defp loss_cooldown_elapsed?(at, seconds, exit_at, _trading_session),
+    do: DateTime.diff(at, exit_at) >= seconds
+
+  # trade_date/2 rolls over at 20:00 ET whatever the policy, so regular
+  # hours (and no or an unknown session) uses the calendar date.
+  defp trade_date(trading_session, at) do
+    if TradingSessions.regular?(trading_session),
+      do: eastern_date(at),
+      else: TradingSessions.trade_date(trading_session, at)
   end
 
   # runs is newest first: the cooldown runs from the latest exit, or the
