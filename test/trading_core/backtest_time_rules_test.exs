@@ -420,8 +420,7 @@ defmodule TradingCore.BacktestTimeRulesTest do
     end
 
     test "only the latest exit decides: a later winner clears an earlier loss" do
-      # Thursday's run loses. Friday's wins, so Friday's next signal
-      # re-enters a bar later.
+      # Thursday's run loses. Friday's wins, so the plain cooldown applies.
       bars =
         minutes(@thu, ~T[10:00:00], ~T[10:04:00], 101) ++
           [bar(@thu, ~T[10:05:00], 99), bar(@thu, ~T[10:06:00], 100)] ++
@@ -430,11 +429,17 @@ defmodule TradingCore.BacktestTimeRulesTest do
           minutes(@fri, ~T[10:07:00], ~T[10:20:00], 101)
 
       assert {:ok, [loss, win, third]} =
-               run(strategy(%{}, %{@after_loss => "rest_of_session"}), bars)
+               run(
+                 strategy(%{}, %{
+                   "reentry_cooldown_seconds" => 600,
+                   @after_loss => "rest_of_session"
+                 }),
+                 bars
+               )
 
       assert Decimal.lt?(loss.pnl, 0)
       assert Decimal.gt?(win.pnl, 0)
-      assert DateTime.diff(third.entry_at, win.exit_at) == 60
+      assert DateTime.diff(third.entry_at, win.exit_at) == 600
     end
 
     test "any exit reason counts, whatever the exit categories" do
@@ -503,6 +508,22 @@ defmodule TradingCore.BacktestTimeRulesTest do
         assert {:ok, [_loss, second]} = run(strategy, bars)
         assert second.entry_at == reentry
       end
+    end
+
+    test "a 24/7 weekend loss counts toward Monday, so it blocks until Monday 20:00 ET" do
+      mon = ~D[2026-10-05]
+
+      bars =
+        minutes(@sat, ~T[10:00:00], ~T[10:04:00], 101) ++
+          [bar(@sat, ~T[10:05:00], 99), bar(@sat, ~T[10:06:00], 100)] ++
+          minutes(@sat, ~T[19:55:00], ~T[20:05:00], 101) ++
+          minutes(mon, ~T[19:55:00], ~T[20:05:00], 101)
+
+      strategy =
+        strategy(%{"trading_session" => "trading_24_7"}, %{@after_loss => "rest_of_session"})
+
+      assert {:ok, [_loss, second]} = run(strategy, bars)
+      assert second.entry_at == et(mon, ~T[20:00:00])
     end
 
     test "an extended loss after 20:00 blocks the whole next day" do
