@@ -741,4 +741,96 @@ defmodule TradingCore.MarketHoursTest do
       assert MarketHours.today_is_a_trading_day?(other_market, now)
     end
   end
+
+  describe "trading_day?/2" do
+    test "a weekday that isn't a holiday, half days included" do
+      assert MarketHours.trading_day?("US_EQUITIES", ~D[2026-12-28])
+      assert MarketHours.trading_day?("US_EQUITIES", ~D[2026-11-27])
+      refute MarketHours.trading_day?("US_EQUITIES", ~D[2026-12-25])
+      refute MarketHours.trading_day?("US_EQUITIES", ~D[2026-12-26])
+      refute MarketHours.trading_day?("US_EQUITIES", ~D[2026-12-27])
+    end
+
+    test "an unrecognized market has no holidays but still no weekends" do
+      assert MarketHours.trading_day?("FOREX", ~D[2026-12-25])
+      refute MarketHours.trading_day?("FOREX", ~D[2026-12-26])
+    end
+  end
+
+  describe "sessions_held/2" do
+    defp et(date, time), do: DateTime.new!(date, time, "America/New_York")
+
+    test "known values for an entry at 2026-12-24 15:00Z (a half day before Christmas)" do
+      entered = ~U[2026-12-24 15:00:00Z]
+
+      for {now, held} <- [
+            {~U[2026-12-25 18:00:00Z], 0},
+            {~U[2026-12-28 14:29:00Z], 0},
+            {~U[2026-12-28 14:30:00Z], 1},
+            {~U[2026-12-29 14:30:00Z], 2}
+          ] do
+        assert MarketHours.sessions_held(entered, now) == held
+      end
+    end
+
+    test "the entry day is 0, even for an entry before that day's open" do
+      day = ~D[2026-11-10]
+      assert MarketHours.sessions_held(et(day, ~T[10:00:00]), et(day, ~T[15:59:00])) == 0
+      assert MarketHours.sessions_held(et(day, ~T[08:00:00]), et(day, ~T[15:59:00])) == 0
+      assert MarketHours.sessions_held(et(day, ~T[08:00:00]), et(day, ~T[23:59:00])) == 0
+    end
+
+    test "a Friday entry is 0 until Monday's open, then 1" do
+      friday = et(~D[2026-11-13], ~T[10:00:00])
+      monday = ~D[2026-11-16]
+
+      assert MarketHours.sessions_held(friday, et(~D[2026-11-14], ~T[12:00:00])) == 0
+      assert MarketHours.sessions_held(friday, et(monday, ~T[00:00:00])) == 0
+      assert MarketHours.sessions_held(friday, et(monday, ~T[09:29:59.999999])) == 0
+      assert MarketHours.sessions_held(friday, et(monday, ~T[09:30:00])) == 1
+      assert MarketHours.sessions_held(friday, et(monday, ~T[16:30:00])) == 1
+      assert MarketHours.sessions_held(friday, et(~D[2026-11-17], ~T[09:29:00])) == 1
+    end
+
+    test "a weekend entry counts Monday" do
+      saturday = et(~D[2026-11-14], ~T[12:00:00])
+      assert MarketHours.sessions_held(saturday, et(~D[2026-11-16], ~T[09:30:00])) == 1
+    end
+
+    test "skips a holiday and counts a half day as one" do
+      # Thanksgiving is 11-26; 11-27 closes at 13:00.
+      wednesday = et(~D[2026-11-25], ~T[10:00:00])
+
+      assert MarketHours.sessions_held(wednesday, et(~D[2026-11-26], ~T[12:00:00])) == 0
+      assert MarketHours.sessions_held(wednesday, et(~D[2026-11-27], ~T[09:30:00])) == 1
+      assert MarketHours.sessions_held(wednesday, et(~D[2026-11-27], ~T[15:00:00])) == 1
+      assert MarketHours.sessions_held(wednesday, et(~D[2026-11-30], ~T[09:30:00])) == 2
+    end
+
+    test "the open follows clock changes both ways" do
+      # Clocks go forward on 2026-03-08: the open moves 14:30Z to 13:30Z.
+      spring = ~U[2026-03-06 15:00:00Z]
+      assert MarketHours.sessions_held(spring, ~U[2026-03-09 13:29:59Z]) == 0
+      assert MarketHours.sessions_held(spring, ~U[2026-03-09 13:30:00Z]) == 1
+
+      # Clocks go back on 2026-11-01: 13:30Z to 14:30Z.
+      autumn = ~U[2026-10-30 15:00:00Z]
+      assert MarketHours.sessions_held(autumn, ~U[2026-11-02 14:29:59Z]) == 0
+      assert MarketHours.sessions_held(autumn, ~U[2026-11-02 14:30:00Z]) == 1
+    end
+
+    test "an evening entry belongs to its New York date, not the next UTC day" do
+      # Tuesday 2026-11-10 20:30 ET.
+      entered = ~U[2026-11-11 01:30:00Z]
+      assert MarketHours.sessions_held(entered, ~U[2026-11-11 14:29:00Z]) == 0
+      assert MarketHours.sessions_held(entered, ~U[2026-11-11 14:30:00Z]) == 1
+    end
+
+    test "now before the entry is 0" do
+      entered = et(~D[2026-11-16], ~T[10:00:00])
+      assert MarketHours.sessions_held(entered, et(~D[2026-11-16], ~T[09:45:00])) == 0
+      assert MarketHours.sessions_held(entered, et(~D[2026-11-16], ~T[08:00:00])) == 0
+      assert MarketHours.sessions_held(entered, et(~D[2026-11-02], ~T[12:00:00])) == 0
+    end
+  end
 end

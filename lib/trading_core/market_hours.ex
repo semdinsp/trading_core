@@ -24,6 +24,10 @@ defmodule TradingCore.MarketHours do
   alias TradingCore.MarketHours.UsEquitiesEarlyCloses
   alias TradingCore.MarketHours.UsEquitiesHolidays
 
+  @us_market "US_EQUITIES"
+  @us_timezone "America/New_York"
+  @us_open ~T[09:30:00]
+
   @doc """
   The next UTC instant `session`'s session closes at or after `now`, i.e.
   the closing bell for today's session if `now` falls before it (even
@@ -113,7 +117,7 @@ defmodule TradingCore.MarketHours do
     {:ok, local_now} = DateTime.shift_zone(now, session.timezone)
     local_time = DateTime.to_time(local_now)
 
-    trading_day?(session, local_now) and
+    session_day?(session, local_now) and
       Time.compare(local_time, session.start_time) != :lt and
       DateTime.compare(now, session_close(session, DateTime.to_date(local_now))) == :lt
   end
@@ -235,7 +239,7 @@ defmodule TradingCore.MarketHours do
   @spec today_is_a_trading_day?(Session.t(), DateTime.t()) :: boolean()
   def today_is_a_trading_day?(%Session{} = session, %DateTime{} = now) do
     {:ok, local_now} = DateTime.shift_zone(now, session.timezone)
-    trading_day?(session, local_now)
+    session_day?(session, local_now)
   end
 
   @doc """
@@ -251,6 +255,50 @@ defmodule TradingCore.MarketHours do
   @spec holiday?(String.t(), Date.t()) :: boolean()
   def holiday?("US_EQUITIES", %Date{} = date), do: UsEquitiesHolidays.holiday?(date)
   def holiday?(_market, %Date{}), do: false
+
+  @doc """
+  `true` if `date` is a weekday that isn't a `holiday?/2` for `market`. A
+  half day is a trading day. An unrecognized `market` has no holidays, so
+  every weekday counts.
+
+  For a date on an exchange's own calendar. To honour a session's
+  `days_of_week` and `extra_holidays`, use `today_is_a_trading_day?/2`.
+  """
+  @spec trading_day?(String.t(), Date.t()) :: boolean()
+  def trading_day?(market, %Date{} = date),
+    do: Date.day_of_week(date) in 1..5 and not holiday?(market, date)
+
+  @doc """
+  US trading days after `entered_at`'s New York date whose 09:30 ET open
+  `now` has passed: the count behind the `max_hold_sessions` time stop,
+  which exits once it reaches the limit.
+
+  The entry day counts 0 whatever time the entry was, and today counts
+  from exactly 09:30:00 ET. So a Friday entry is at 0 until Monday's open,
+  then 1. A half day counts as one. `now` before `entered_at` is 0.
+
+  Always the US equities calendar, whatever the symbol's exchange.
+
+  Replaces trading_live's `SetRuns.sessions_held/2` and
+  trading_options_sim's `HoldLimit.sessions_held/2`.
+  """
+  @spec sessions_held(DateTime.t(), DateTime.t()) :: non_neg_integer()
+  def sessions_held(%DateTime{} = entered_at, %DateTime{} = now) do
+    entry_day = entered_at |> DateTime.shift_zone!(@us_timezone) |> DateTime.to_date()
+    local_now = DateTime.shift_zone!(now, @us_timezone)
+    today = DateTime.to_date(local_now)
+
+    # The latest date whose open `now` has passed, trading day or not.
+    last_day =
+      if Time.compare(DateTime.to_time(local_now), @us_open) == :lt,
+        do: Date.add(today, -1),
+        else: today
+
+    entry_day
+    |> Date.add(1)
+    |> Date.range(last_day, 1)
+    |> Enum.count(&trading_day?(@us_market, &1))
+  end
 
   @doc """
   The early close for `market` on `date` as `{time, timezone}` — the
@@ -331,7 +379,7 @@ defmodule TradingCore.MarketHours do
   # original zone) since every caller already has `local_now` on hand from
   # its own `DateTime.shift_zone/2` call and shifting twice would be
   # redundant.
-  defp trading_day?(%Session{days_of_week: days_of_week} = session, %DateTime{} = local_now) do
+  defp session_day?(%Session{days_of_week: days_of_week} = session, %DateTime{} = local_now) do
     date = DateTime.to_date(local_now)
     weekday = Date.day_of_week(date)
     weekday in days_of_week and not session_holiday?(session, date)
